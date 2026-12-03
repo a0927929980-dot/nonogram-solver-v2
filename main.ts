@@ -59,20 +59,41 @@ interface BestState {
 interface Schedule {
   damp: number;
   frac: number;
+  cap: number;
   handoff: number;
   initIters: number;
   roundIters: number;
+  clamp: number;
+  gamma: number;
+  colFirst: boolean;
+  rev: boolean;
+  minSide: boolean;
+  useRaw: boolean;
+  noise: number;
+  seed: number;
+  mrvProbeAt: number;
+  taper: boolean;
+  bpBudget: number;
 }
 
 type LineStatus = 'solved' | 'stuck' | 'contradiction' | 'budget';
 
 const SCHEDULES: Schedule[] = [
-  { damp: 0.50, frac: 0.030, handoff: 260, initIters: 25, roundIters: 8 },
-  { damp: 0.50, frac: 0.040, handoff: 150, initIters: 25, roundIters: 8 },
-  { damp: 0.35, frac: 0.020, handoff: 220, initIters: 30, roundIters: 10 },
-  { damp: 0.65, frac: 0.020, handoff: 220, initIters: 30, roundIters: 10 },
-  { damp: 0.45, frac: 0.015, handoff: 300, initIters: 35, roundIters: 10 },
+  { damp: 0.60, frac: 0.025, cap: 40, handoff: 300, initIters: 35, roundIters: 10, clamp: 10, gamma: 0.00, colFirst: false, rev: false, minSide: true, useRaw: true, noise: 0.0, seed: 0, mrvProbeAt: 950, taper: true, bpBudget: 85_000 },
+  { damp: 0.50, frac: 0.030, cap: 999, handoff: 260, initIters: 25, roundIters: 8, clamp: 8, gamma: 0.00, colFirst: false, rev: false, minSide: false, useRaw: false, noise: 0.0, seed: 0, mrvProbeAt: 0, taper: false, bpBudget: 65_000 },
+  { damp: 0.55, frac: 0.022, cap: 35, handoff: 300, initIters: 35, roundIters: 10, clamp: 10, gamma: 0.10, colFirst: true, rev: true, minSide: true, useRaw: true, noise: 0.0, seed: 0, mrvProbeAt: 1100, taper: true, bpBudget: 75_000 },
+  { damp: 0.55, frac: 0.022, cap: 35, handoff: 300, initIters: 35, roundIters: 10, clamp: 11, gamma: 0.00, colFirst: false, rev: false, minSide: true, useRaw: true, noise: 0.70, seed: 2674, mrvProbeAt: 1400, taper: true, bpBudget: 75_000 },
+  { damp: 0.55, frac: 0.022, cap: 35, handoff: 300, initIters: 35, roundIters: 10, clamp: 11, gamma: 0.00, colFirst: false, rev: false, minSide: true, useRaw: true, noise: 0.70, seed: 2674, mrvProbeAt: 1200, taper: false, bpBudget: 75_000 },
+  { damp: 0.45, frac: 0.020, cap: 35, handoff: 300, initIters: 38, roundIters: 10, clamp: 9, gamma: 0.00, colFirst: false, rev: true, minSide: false, useRaw: true, noise: 0.0, seed: 0, mrvProbeAt: 1200, taper: true, bpBudget: 75_000 },
 ];
+
+function detNoise(seed: number, idx: number): number {
+  let h = (seed ^ Math.imul(idx + 1, 2654435761)) >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 2246822519) >>> 0;
+  h ^= h >>> 13;
+  return (h / 4294967295) * 2 - 1;
+}
 
 function parseClue(s: string): number[] {
   const t = s.trim();
@@ -904,28 +925,42 @@ function runBPStage3(
   best: BestState
 ): Uint8Array | null {
   const { W, H, N, clues } = puzzle;
-  const { lineBuf, extBuf, margZ0, margZ1 } = buf;
+  const { lineBuf, extBuf, margZ0, margZ1, rowUnk, colUnk } = buf;
 
   const tryRollbacks = (checkpoints: Uint8Array[], fromIdx: number): Uint8Array | null => {
     for (let ci = fromIdx; ci >= 0 && ws.work < ws.maxWork; ci--) {
       const cg = checkpoints[ci]!.slice();
-      const lim = Math.min(ws.maxWork, ws.work + 75_000);
-      const r = stage2Search(puzzle, cg, ws, lim, 60_000, buf, best);
+      const lim = Math.min(ws.maxWork, ws.work + 50_000);
+      const r = stage2Search(puzzle, cg, ws, lim, 40_000, buf, best);
       if (r === 'solved') return cg;
+      if (r === 'budget') break;
     }
     return null;
   };
 
   for (let si = 0; si < SCHEDULES.length && ws.work < ws.maxWork; si++) {
     const sched = SCHEDULES[si]!;
+    const schedLim = Math.min(ws.maxWork, ws.work + sched.bpBudget);
     const grid = initGrid.slice();
     const mR2C = new Float64Array(N);
     const mC2R = new Float64Array(N);
+    const rawR = new Float64Array(N);
+    const rawC = new Float64Array(N);
     const bpBelief = new Float64Array(N);
+    const rField = new Float64Array(N);
     const checkpoints: Uint8Array[] = [];
     let round = 0;
 
-    while (ws.work < ws.maxWork) {
+    if (sched.noise > 0) {
+      for (let i = 0; i < N; i++) {
+        if (grid[i] === UNKNOWN) {
+          mR2C[i] = sched.noise * detNoise(sched.seed, i);
+          mC2R[i] = sched.noise * detNoise(sched.seed + 997, i);
+        }
+      }
+    }
+
+    while (ws.work < schedLim) {
       const unk = countUnknown(grid);
       if (unk === 0) {
         if (verify(puzzle, grid, buf)) {
@@ -937,13 +972,13 @@ function runBPStage3(
         break;
       }
 
-      if (unk <= 350 && checkpoints.length < 6) {
+      if (unk <= 360 && checkpoints.length < 6) {
         checkpoints.push(grid.slice());
       }
 
       if (unk <= sched.handoff) {
-        const lim = Math.min(ws.maxWork, ws.work + 75_000);
-        const r = stage2Search(puzzle, grid, ws, lim, 60_000, buf, best);
+        const lim = Math.min(ws.maxWork, ws.work + 65_000);
+        const r = stage2Search(puzzle, grid, ws, lim, 50_000, buf, best);
         if (r === 'solved') return grid;
         const rb = tryRollbacks(checkpoints, checkpoints.length - 2);
         if (rb !== null) return rb;
@@ -953,103 +988,108 @@ function runBPStage3(
       const maxIters = round === 0 ? sched.initIters : sched.roundIters;
       let contradiction = false;
 
-      for (let iter = 0; iter < maxIters && ws.work < ws.maxWork; iter++) {
+      for (let iter = 0; iter < maxIters && ws.work < schedLim; iter++) {
         let maxDiff = 0;
+        const gScale = sched.gamma * (iter / Math.max(1, maxIters - 1));
 
-        for (let y = 0; y < H; y++) {
-          const base = y * W;
-          let lineUnk = 0;
-          for (let x = 0; x < W; x++) {
-            const idx = base + x;
-            const v = grid[idx]!;
-            lineBuf[x] = v;
-            extBuf[x] = mC2R[idx]!;
-            if (v === UNKNOWN) lineUnk++;
+        const passRows = (): boolean => {
+          const yStart = sched.rev ? H - 1 : 0;
+          const yEnd = sched.rev ? -1 : H;
+          const yStep = sched.rev ? -1 : 1;
+          for (let y = yStart; y !== yEnd; y += yStep) {
+            const base = y * W;
+            let lineUnk = 0;
+            for (let x = 0; x < W; x++) {
+              const idx = base + x;
+              const v = grid[idx]!;
+              lineBuf[x] = v;
+              extBuf[x] = mC2R[idx]! + gScale * rField[idx]!;
+              if (v === UNKNOWN) lineUnk++;
+            }
+            if (lineUnk === 0) continue;
+            if (ws.work >= schedLim) break;
+            ws.work++;
+            const Z = softLineMarginal(lineBuf, W, clues[y]!, extBuf, buf);
+            if (!(Z > 0)) return false;
+            for (let x = 0; x < W; x++) {
+              if (lineBuf[x] !== UNKNOWN) continue;
+              const idx = base + x;
+              const z1v = margZ1[x]!;
+              const z0v = margZ0[x]!;
+              if (z1v <= 0 && z0v <= 0) return false;
+              const unc = z1v <= 0 ? -50 : z0v <= 0 ? 50 : Math.log(z1v) - Math.log(z0v) - extBuf[x]!;
+              rawR[idx] = unc;
+              let raw = unc;
+              if (raw > sched.clamp) raw = sched.clamp;
+              else if (raw < -sched.clamp) raw = -sched.clamp;
+              const oldM = mR2C[idx]!;
+              const newM = sched.damp * raw + (1 - sched.damp) * oldM;
+              const diff = Math.abs(newM - oldM);
+              if (diff > maxDiff) maxDiff = diff;
+              mR2C[idx] = newM;
+            }
           }
-          if (lineUnk === 0) continue;
-          if (ws.work >= ws.maxWork) break;
-          ws.work++;
-          const Z = softLineMarginal(lineBuf, W, clues[y]!, extBuf, buf);
-          if (!(Z > 0)) {
-            contradiction = true;
+          return true;
+        };
+
+        const passCols = (): boolean => {
+          const xStart = sched.rev ? W - 1 : 0;
+          const xEnd = sched.rev ? -1 : W;
+          const xStep = sched.rev ? -1 : 1;
+          for (let x = xStart; x !== xEnd; x += xStep) {
+            let lineUnk = 0;
+            for (let y = 0; y < H; y++) {
+              const idx = y * W + x;
+              const v = grid[idx]!;
+              lineBuf[y] = v;
+              extBuf[y] = mR2C[idx]! + gScale * rField[idx]!;
+              if (v === UNKNOWN) lineUnk++;
+            }
+            if (lineUnk === 0) continue;
+            if (ws.work >= schedLim) break;
+            ws.work++;
+            const Z = softLineMarginal(lineBuf, H, clues[H + x]!, extBuf, buf);
+            if (!(Z > 0)) return false;
+            for (let y = 0; y < H; y++) {
+              if (lineBuf[y] !== UNKNOWN) continue;
+              const idx = y * W + x;
+              const z1v = margZ1[y]!;
+              const z0v = margZ0[y]!;
+              if (z1v <= 0 && z0v <= 0) return false;
+              const unc = z1v <= 0 ? -50 : z0v <= 0 ? 50 : Math.log(z1v) - Math.log(z0v) - extBuf[y]!;
+              rawC[idx] = unc;
+              let raw = unc;
+              if (raw > sched.clamp) raw = sched.clamp;
+              else if (raw < -sched.clamp) raw = -sched.clamp;
+              const oldM = mC2R[idx]!;
+              const newM = sched.damp * raw + (1 - sched.damp) * oldM;
+              const diff = Math.abs(newM - oldM);
+              if (diff > maxDiff) maxDiff = diff;
+              mC2R[idx] = newM;
+              if (sched.gamma > 0) rField[idx] = mR2C[idx]! + newM;
+            }
+          }
+          return true;
+        };
+
+        if (sched.colFirst) {
+          if (!passCols() || ws.work >= schedLim || !passRows()) {
+            if (ws.work < schedLim) contradiction = true;
             break;
           }
-          for (let x = 0; x < W; x++) {
-            if (lineBuf[x] !== UNKNOWN) continue;
-            const idx = base + x;
-            const z1v = margZ1[x]!;
-            const z0v = margZ0[x]!;
-            if (z1v <= 0 && z0v <= 0) {
-              contradiction = true;
-              break;
-            }
-            let raw: number;
-            if (z1v <= 0) raw = -8;
-            else if (z0v <= 0) raw = 8;
-            else {
-              raw = Math.log(z1v) - Math.log(z0v) - extBuf[x]!;
-              if (raw > 8) raw = 8;
-              else if (raw < -8) raw = -8;
-            }
-            const oldM = mR2C[idx]!;
-            const newM = sched.damp * raw + (1 - sched.damp) * oldM;
-            const diff = Math.abs(newM - oldM);
-            if (diff > maxDiff) maxDiff = diff;
-            mR2C[idx] = newM;
-          }
-          if (contradiction) break;
-        }
-        if (contradiction || ws.work >= ws.maxWork) break;
-
-        for (let x = 0; x < W; x++) {
-          let lineUnk = 0;
-          for (let y = 0; y < H; y++) {
-            const idx = y * W + x;
-            const v = grid[idx]!;
-            lineBuf[y] = v;
-            extBuf[y] = mR2C[idx]!;
-            if (v === UNKNOWN) lineUnk++;
-          }
-          if (lineUnk === 0) continue;
-          if (ws.work >= ws.maxWork) break;
-          ws.work++;
-          const Z = softLineMarginal(lineBuf, H, clues[H + x]!, extBuf, buf);
-          if (!(Z > 0)) {
-            contradiction = true;
+        } else {
+          if (!passRows() || ws.work >= schedLim || !passCols()) {
+            if (ws.work < schedLim) contradiction = true;
             break;
           }
-          for (let y = 0; y < H; y++) {
-            if (lineBuf[y] !== UNKNOWN) continue;
-            const idx = y * W + x;
-            const z1v = margZ1[y]!;
-            const z0v = margZ0[y]!;
-            if (z1v <= 0 && z0v <= 0) {
-              contradiction = true;
-              break;
-            }
-            let raw: number;
-            if (z1v <= 0) raw = -8;
-            else if (z0v <= 0) raw = 8;
-            else {
-              raw = Math.log(z1v) - Math.log(z0v) - extBuf[y]!;
-              if (raw > 8) raw = 8;
-              else if (raw < -8) raw = -8;
-            }
-            const oldM = mC2R[idx]!;
-            const newM = sched.damp * raw + (1 - sched.damp) * oldM;
-            const diff = Math.abs(newM - oldM);
-            if (diff > maxDiff) maxDiff = diff;
-            mC2R[idx] = newM;
-          }
-          if (contradiction) break;
         }
-        if (contradiction || maxDiff < 1e-4) break;
+        if (maxDiff < 1e-4) break;
       }
 
       const unkCells: number[] = [];
       for (let i = 0; i < N; i++) {
         if (grid[i] === UNKNOWN) {
-          bpBelief[i] = mR2C[i]! + mC2R[i]!;
+          bpBelief[i] = sched.useRaw ? rawR[i]! + rawC[i]! : mR2C[i]! + mC2R[i]!;
           unkCells.push(i);
         } else {
           bpBelief[i] = grid[i] === FILLED ? 8 : -8;
@@ -1062,13 +1102,139 @@ function runBPStage3(
         if (rb !== null) return rb;
         break;
       }
-      if (ws.work >= ws.maxWork) break;
+      if (ws.work >= schedLim) break;
+
+      if (sched.mrvProbeAt > 0 && unk <= sched.mrvProbeAt && round % 3 === 0) {
+        rowUnk.fill(0);
+        colUnk.fill(0);
+        for (let t = 0; t < unkCells.length; t++) {
+          const c = unkCells[t]!;
+          rowUnk[(c / W) | 0]!++;
+          colUnk[c % W]!++;
+        }
+        const mrvCells = unkCells.slice().sort((a, b) => {
+          const sa = rowUnk[(a / W) | 0]! + colUnk[a % W]!;
+          const sb = rowUnk[(b / W) | 0]! + colUnk[b % W]!;
+          return sa !== sb ? sa - sb : a - b;
+        });
+        let deduced = false;
+        let hitBudget = false;
+        const probeLim = Math.min(mrvCells.length, 25);
+        for (let t = 0; t < probeLim && ws.work < schedLim; t++) {
+          const c = mrvCells[t]!;
+          if (grid[c] !== UNKNOWN) continue;
+          const y = (c / W) | 0;
+          const x = c % W;
+
+          const g1 = grid.slice();
+          g1[c] = FILLED;
+          const r1 = lineSolve(puzzle, g1, ws, schedLim, [y, H + x], buf);
+          if (r1 === 'solved') {
+            updateBest(best, g1, null);
+            return g1;
+          }
+          if (r1 === 'budget') {
+            hitBudget = true;
+            break;
+          }
+          if (r1 === 'contradiction') {
+            grid[c] = EMPTY;
+            const r2 = lineSolve(puzzle, grid, ws, schedLim, [y, H + x], buf);
+            if (r2 === 'solved') {
+              updateBest(best, grid, null);
+              return grid;
+            }
+            if (r2 === 'contradiction') {
+              contradiction = true;
+              break;
+            }
+            if (r2 === 'budget') {
+              updateBest(best, grid, bpBelief);
+              hitBudget = true;
+              break;
+            }
+            deduced = true;
+            continue;
+          }
+
+          const g2 = grid.slice();
+          g2[c] = EMPTY;
+          const r2 = lineSolve(puzzle, g2, ws, schedLim, [y, H + x], buf);
+          if (r2 === 'solved') {
+            updateBest(best, g2, null);
+            return g2;
+          }
+          if (r2 === 'budget') {
+            hitBudget = true;
+            break;
+          }
+          if (r2 === 'contradiction') {
+            grid.set(g1);
+            deduced = true;
+            continue;
+          }
+
+          const dirtyI: number[] = [];
+          for (let i = 0; i < N; i++) {
+            if (grid[i] === UNKNOWN && g1[i] !== UNKNOWN && g1[i] === g2[i]) {
+              grid[i] = g1[i]!;
+              dirtyI.push((i / W) | 0, H + (i % W));
+            }
+          }
+          if (dirtyI.length > 0) {
+            const ri = lineSolve(puzzle, grid, ws, schedLim, dirtyI, buf);
+            if (ri === 'solved') {
+              updateBest(best, grid, null);
+              return grid;
+            }
+            if (ri === 'contradiction') {
+              contradiction = true;
+              break;
+            }
+            if (ri === 'budget') {
+              updateBest(best, grid, bpBelief);
+              hitBudget = true;
+              break;
+            }
+            deduced = true;
+          }
+        }
+        if (contradiction) {
+          const rb = tryRollbacks(checkpoints, checkpoints.length - 1);
+          if (rb !== null) return rb;
+          break;
+        }
+        if (hitBudget || ws.work >= schedLim) {
+          updateBest(best, grid, bpBelief);
+          break;
+        }
+        if (deduced) {
+          updateBest(best, grid, bpBelief);
+          round++;
+          continue;
+        }
+      }
 
       unkCells.sort((a, b) => {
+        if (sched.minSide) {
+          const ma = Math.min(Math.abs(rawR[a]!), Math.abs(rawC[a]!));
+          const mb = Math.min(Math.abs(rawR[b]!), Math.abs(rawC[b]!));
+          if (mb !== ma) return mb - ma;
+        }
         const d = Math.abs(bpBelief[b]!) - Math.abs(bpBelief[a]!);
         return d !== 0 ? d : a - b;
       });
-      const batch = Math.max(1, Math.ceil(unkCells.length * sched.frac));
+
+      let batch: number;
+      if (sched.taper) {
+        const cap = unk > 2400 ? sched.cap : unk > 1000 ? Math.min(sched.cap, 20) : Math.min(sched.cap, 12);
+        const frac = unk > 2400 ? sched.frac : 0.014;
+        batch = Math.max(1, Math.min(cap, Math.ceil(unkCells.length * frac)));
+      } else {
+        batch = Math.max(1, Math.min(sched.cap, Math.ceil(unkCells.length * sched.frac)));
+      }
+
+      const prevGrid = grid.slice();
       const dirty: number[] = [];
       for (let t = 0; t < batch; t++) {
         const c = unkCells[t]!;
@@ -1076,17 +1242,39 @@ function runBPStage3(
         dirty.push((c / W) | 0, H + (c % W));
       }
 
-      const ls = lineSolve(puzzle, grid, ws, ws.maxWork, dirty, buf);
+      const ls = lineSolve(puzzle, grid, ws, schedLim, dirty, buf);
       if (ls === 'solved') {
         updateBest(best, grid, null);
         return grid;
       }
       if (ls === 'contradiction') {
-        const rb = tryRollbacks(checkpoints, checkpoints.length - 1);
-        if (rb !== null) return rb;
-        break;
-      }
-      if (ls === 'budget') {
+        grid.set(prevGrid);
+        const half = batch >> 1;
+        let recovered = false;
+        if (half >= 1) {
+          const d2: number[] = [];
+          for (let t = 0; t < half; t++) {
+            const c = unkCells[t]!;
+            grid[c] = bpBelief[c]! >= 0 ? FILLED : EMPTY;
+            d2.push((c / W) | 0, H + (c % W));
+          }
+          const ls2 = lineSolve(puzzle, grid, ws, schedLim, d2, buf);
+          if (ls2 === 'solved') {
+            updateBest(best, grid, null);
+            return grid;
+          }
+          if (ls2 === 'budget') {
+            updateBest(best, grid, bpBelief);
+            break;
+          }
+          if (ls2 !== 'contradiction') recovered = true;
+        }
+        if (!recovered) {
+          const rb = tryRollbacks(checkpoints, checkpoints.length - 1);
+          if (rb !== null) return rb;
+          break;
+        }
+      } else if (ls === 'budget') {
         updateBest(best, grid, bpBelief);
         break;
       }
